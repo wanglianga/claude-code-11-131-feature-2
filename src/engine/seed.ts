@@ -262,9 +262,87 @@ export const LEVEL_EX_TWO_LOCO: Level = {
   goals: [],
 };
 
+// ====================================================================
+// 关卡 6：长直段挂脱（提示搜索引擎专用验证场）
+//
+// 布局示意：
+//  北支路（可挂货车）x=6：挡(6,1) — R2红甲(6,3) — R1红乙(6,2)
+//                                   | 支端N（SW1 初始 A=东直）
+//  长直段 y=4：挡(0,4) — L机车(1,4) ···· SW1(6,4) 干W/支E直·N岔 ···· (8,4)指定脱钩停位 ···· SW2(10,4) 干W/支E直·S岔 — Q蓝车(11,4) — 挡(12,4)
+//                                                                 | 支端S
+//  南目标股道 x=10：                       R2(10,5) → R1(10,6) — 挡(10,7)
+//
+// 关键考点：
+//  - 长直段被 SW1/SW2 两个道岔切成三段，宏搜索必须在道岔格及其前一格截断；
+//  - (8,4) 是直段中间的“指定停位”（Q 的身份目标读格，可在该处脱钩），宏行驶不得压缩跨过；
+//  - 北支路两台同色红车 R2/R1 身份目标不同（(10,5)=R2、(10,6)=R1），同色不可合并；
+//  - 机车先中途挂北支路车链、送红车入南股道后必须脱钩（不脱钩就无法离串去拉 Q），
+//    再东行空跑挂 Q、拉回 (8,4) 停位；机车空跑同样计按钮操作。
+// ====================================================================
+
+export const LEVEL_HINT_YARD: Level = {
+  id: 'builtin-hint-yard',
+  name: '提示演练 · 长直段挂脱与身份停位',
+  author: '工坊内置',
+  description:
+    '机车先沿长直段东行，在 SW1 切北岔挂接两台同色红车（R2 甲 / R1 乙，身份目标不同），' +
+    '拉出后送进 SW2 南目标股道并脱钩；再空跑东行挂接蓝车 Q，把它拉回直段中间的指定停位 (8,4)，' +
+    '停位正确即满足该目标（也可在该处再手动脱钩）。用右侧「💡 可执行提示」可分别用逐格 BFS 与宏压缩有权搜索' +
+    '求最少按钮计划：宏会在道岔、可挂位置与 (8,4) 目标停位截断，不会跨过指定停位，并可展开恢复出全部逐格动作。',
+  width: 13,
+  height: 9,
+  tags: ['提示', '长直段', '宏压缩', '挂接脱钩', '身份目标'],
+  builtin: true,
+  createdAt: BASE_TS,
+  updatedAt: BASE_TS,
+  cells: [
+    // 主直段 y=4，x=0..12（x=6、x=10 为道岔）
+    ...Array.from({ length: 13 }, (_, x) => {
+      if (x === 6) return switchCell(6, 4, 3, 1, 0, 'A'); // 干W，A=E直，B=N北支路
+      if (x === 10) return switchCell(10, 4, 3, 1, 2, 'A'); // 干W，A=E直，B=S南目标
+      return hCell(x, 4);
+    }),
+    bufferCell(0, 4, 1), // 西端车挡朝东
+    bufferCell(12, 4, 3), // 东端车挡朝西
+    // 北支路（同色红车链，R2 靠近道岔）
+    vCell(6, 3),
+    vCell(6, 2),
+    bufferCell(6, 1, 2),
+    // 南目标股道
+    vCell(10, 5),
+    vCell(10, 6),
+    bufferCell(10, 7, 0),
+  ],
+  vehicles: [
+    vehicle('hint-loco', 'loco', 'yellow', 'L 机车', 1, 4, 1),
+    vehicle('hint-r2', 'wagon', 'red', 'R2 红车甲', 6, 3, 0),
+    vehicle('hint-r1', 'wagon', 'red', 'R1 红车乙', 6, 2, 0),
+    vehicle('hint-q', 'wagon', 'blue', 'Q 蓝车', 11, 4, 1),
+  ],
+  links: [link('hint-lk-r21', 'hint-r2', 'hint-r1')],
+  goals: [
+    {
+      id: 'hint-goal-south',
+      name: 'H1 南目标股道（身份读序：R2 甲 → R1 乙）',
+      cells: ['cell-10-5', 'cell-10-6'],
+      expects: [
+        { match: 'id', value: 'hint-r2' },
+        { match: 'id', value: 'hint-r1' },
+      ],
+    },
+    {
+      id: 'hint-goal-mid',
+      name: 'H2 直段指定停位（(8,4) 必须停 Q 蓝车，可在此脱钩）',
+      cells: ['cell-8-4'],
+      expects: [{ match: 'id', value: 'hint-q' }],
+    },
+  ],
+};
+
 export const BUILTIN_LEVELS: Level[] = [
   LEVEL_LOADING,
   LEVEL_SWITCH_SCENARIO,
+  LEVEL_HINT_YARD,
   LEVEL_EX_COLLISION,
   LEVEL_EX_HOOK,
   LEVEL_EX_TWO_LOCO,

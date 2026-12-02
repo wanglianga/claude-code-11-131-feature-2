@@ -11,6 +11,7 @@ import {
 import { buildCellIndex, cellById, activeBranch } from '../engine/grid';
 import { buildChainGraph, Chain } from '../engine/chains';
 import { planMove } from '../engine/engine';
+import { isHintAligned, nextHintAction } from '../engine/hint';
 import type { Studio } from '../state/studio';
 
 const CELL = 76;
@@ -145,6 +146,39 @@ export function Board({ s }: { s: Studio }) {
     }
     return out;
   }, [s.mode, s.selection, game]);
+
+  // 提示计划的“下一动作”棋盘高亮（仅在计划与当前局面对齐时显示）
+  const hintMarker = useMemo(() => {
+    if (s.mode !== 'play' || !game || !s.hintReport || s.hintSearching) return null;
+    if (!isHintAligned(s.hintReport, game, s.hintCursor)) return null;
+    const action = nextHintAction(s.hintReport, s.hintCursor);
+    if (!action) return null;
+    const cellAt = (id: string) => cellById(cells, id);
+    if (action.type === 'move') {
+      const p = planMove(game, action.vehicleId, action.end);
+      if (!p.ok) return null;
+      return { kind: 'move' as const, x: p.targetCell.x, y: p.targetCell.y, text: action.end === 'head' ? '首' : '尾' };
+    }
+    if (action.type === 'switch') {
+      const c = cellAt(action.cellId);
+      return c ? { kind: 'switch' as const, x: c.x, y: c.y, text: '岔' } : null;
+    }
+    if (action.type === 'couple') {
+      const ca = s.play.vehicles.find((v) => v.id === action.a);
+      const cb = s.play.vehicles.find((v) => v.id === action.b);
+      const a = ca ? cellAt(ca.cellId) : undefined;
+      const b = cb ? cellAt(cb.cellId) : undefined;
+      return a && b ? { kind: 'couple' as const, ax: a.x, ay: a.y, bx: b.x, by: b.y } : null;
+    }
+    // uncouple：高亮该连接两端车辆所在格
+    const link = game.links.find((l) => (l.a === action.a && l.b === action.b) || (l.a === action.b && l.b === action.a));
+    if (!link) return null;
+    const la = s.play.vehicles.find((v) => v.id === link.a);
+    const lb = s.play.vehicles.find((v) => v.id === link.b);
+    const a = la ? cellAt(la.cellId) : undefined;
+    const b = lb ? cellAt(lb.cellId) : undefined;
+    return a && b ? { kind: 'uncouple' as const, ax: a.x, ay: a.y, bx: b.x, by: b.y } : null;
+  }, [s.mode, s.hintReport, s.hintCursor, s.hintSearching, game, cells, s.play.vehicles]);
 
   const toGrid = (clientX: number, clientY: number): { x: number; y: number } => {
     const svg = svgRef.current;
@@ -502,6 +536,62 @@ export function Board({ s }: { s: Studio }) {
           }
           return null;
         })}
+
+        {/* 提示计划“下一动作”高亮 */}
+        {hintMarker && (
+          <g pointerEvents="none">
+            {(hintMarker.kind === 'move' || hintMarker.kind === 'switch') && (
+              <g>
+                <rect
+                  x={cx(hintMarker.x) - HALF + 5}
+                  y={cy(hintMarker.y) - HALF + 5}
+                  width={CELL - 10}
+                  height={CELL - 10}
+                  rx={13}
+                  fill="rgba(56,189,248,0.16)"
+                  stroke="#38bdf8"
+                  strokeWidth={3}
+                  strokeDasharray="7 5"
+                  className="hint-next-pulse"
+                />
+                <g transform={`translate(${cx(hintMarker.x) + HALF - 14} ${cy(hintMarker.y) - HALF + 14})`}>
+                  <circle r={11} fill="#0284c7" stroke="#e0f2fe" strokeWidth={1.6} />
+                  <text y={4} textAnchor="middle" fontSize={11} fontWeight={900} fill="#fff">
+                    {hintMarker.text}
+                  </text>
+                </g>
+              </g>
+            )}
+            {(hintMarker.kind === 'couple' || hintMarker.kind === 'uncouple') && (
+              <>
+                {[
+                  [hintMarker.ax, hintMarker.ay],
+                  [hintMarker.bx, hintMarker.by],
+                ].map(([x, y], i) => (
+                  <rect
+                    key={i}
+                    x={cx(x) - HALF + 5}
+                    y={cy(y) - HALF + 5}
+                    width={CELL - 10}
+                    height={CELL - 10}
+                    rx={13}
+                    fill={hintMarker.kind === 'couple' ? 'rgba(34,197,94,0.14)' : 'rgba(245,158,11,0.16)'}
+                    stroke={hintMarker.kind === 'couple' ? '#22c55e' : '#f59e0b'}
+                    strokeWidth={3}
+                    strokeDasharray="7 5"
+                    className="hint-next-pulse"
+                  />
+                ))}
+                <g transform={`translate(${(cx(hintMarker.ax) + cx(hintMarker.bx)) / 2} ${(cy(hintMarker.ay) + cy(hintMarker.by)) / 2})`}>
+                  <circle r={12} fill={hintMarker.kind === 'couple' ? '#16a34a' : '#d97706'} stroke="#fff" strokeWidth={1.6} />
+                  <text y={4.2} textAnchor="middle" fontSize={13} fontWeight={900} fill="#fff">
+                    {hintMarker.kind === 'couple' ? '🔗' : '✂'}
+                  </text>
+                </g>
+              </>
+            )}
+          </g>
+        )}
 
         {/* 连接器 / 挂钩 */}
         {links.map((lk) => {

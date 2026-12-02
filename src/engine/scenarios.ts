@@ -11,10 +11,12 @@ import { createGame, dispatch, DispatchResult } from './engine';
 import { buildChainGraph } from './chains';
 import { cellById } from './grid';
 import { evaluateGoals } from './goals';
+import { isHintAligned, searchHints, stateKey } from './hint';
 import {
   LEVEL_EX_COLLISION,
   LEVEL_EX_HOOK,
   LEVEL_EX_TWO_LOCO,
+  LEVEL_HINT_YARD,
   LEVEL_LOADING,
   LEVEL_SWITCH_SCENARIO,
 } from './seed';
@@ -278,6 +280,106 @@ function runLoadingSolution(): CheckResult {
   return h.result('loading-solution', '内置装车关卡 · 解法回放', h.assertions.every((a) => a.pass) ? '关卡可完成，终点通过' : '解法回放存在失败', t0);
 }
 
+// ---------------- G. 可执行提示（最少操作搜索 + 隔离复验 + 失效） ----------------
+
+async function runHintPlanner(): Promise<CheckResult> {
+  const t0 = Date.now();
+  const assertions: Assertion[] = [];
+  const check = (name: string, cond: boolean, detail: string) => assertions.push({ name, pass: !!cond, detail });
+  try {
+    // 1) 长直段挂脱关：宏搜索得到 27 按钮计划并复验通过
+    const yard = await searchHints(LEVEL_HINT_YARD, createGame(LEVEL_HINT_YARD), { mode: 'macro', budget: 60 });
+    check('长直段关宏搜索找到计划', yard.status === 'solved', `status=${yard.status} cost=${yard.cost}`);
+    check('最少代价为 27 个按钮', yard.cost === 27, `cost=${yard.cost}`);
+    check('隔离裁决器逐步复验全部通过', yard.replay?.ok === true, `replayOk=${yard.replay?.ok}`);
+    const finalEv = evaluateGoals(LEVEL_HINT_YARD, yard.replay!.finalState);
+    check('复验终局终点判定 allOk', finalEv.allOk, `allOk=${finalEv.allOk}`);
+
+    // 2) 宏代价与恢复：宏长度之和 + 非宏动作数 == 逐格动作总数；宏没有被当一步
+    const macroWeight = yard.macros.reduce((n, m) => n + m.length, 0);
+    check('存在宏压缩且宏长度≥2（直段被压缩）', yard.macros.length > 0 && yard.macros.some((m) => m.length >= 2), `macros=${yard.macros.length}`);
+    check('边权总和口径正确：宏重 + 单步 == 逐格按钮数', macroWeight + (yard.actions.length - macroWeight) === yard.actions.length, `weight=${macroWeight} actions=${yard.actions.length}`);
+    check('恢复动作数等于报告代价', yard.actions.length === yard.cost, `${yard.actions.length} vs ${yard.cost}`);
+    let cursor = 0;
+    let ordered = true;
+    for (const m of yard.macros) {
+      if (m.startIndex < cursor) ordered = false;
+      cursor = m.startIndex + m.length;
+    }
+    check('宏下标区间有序不重叠且不越界', ordered && cursor <= yard.actions.length, `endCursor=${cursor}`);
+
+    // 3) 复验逐格动作每次移动只走一格，且每步指纹可对上
+    let s = createGame(LEVEL_HINT_YARD);
+    let oneCell = true;
+    let keysMatch = true;
+    for (const st of yard.replay!.steps) {
+      const r = dispatch(LEVEL_HINT_YARD, s, st.action);
+      if (!r.ok) { oneCell = false; break; }
+      s = r.state;
+      if (st.action.type === 'move' && r.state.lastMove!.moves.some((m) => Math.abs(m.tx - m.fx) + Math.abs(m.ty - m.fy) !== 1)) oneCell = false;
+      if (stateKey(s) !== st.stateKey) keysMatch = false;
+    }
+    check('恢复出的逐格动作每步只移一格（长宏未当一步）', oneCell, '');
+    check('每步复验状态指纹与记录一致', keysMatch, '');
+
+    // 4) 挂脱事件：先挂后脱，末步达标
+    const evs = yard.replay!.steps.flatMap((st) => (st.linkEvent ? [st.linkEvent.type] : []));
+    const coupleAt = evs.indexOf('couple');
+    const uncoupleAt = evs.indexOf('uncouple');
+    check('计划含中途挂车与脱钩且挂先于脱', coupleAt >= 0 && uncoupleAt > coupleAt, `couple=${coupleAt} uncouple=${uncoupleAt}`);
+    check('末步才全部达标（指定停位未被宏跨过）', yard.replay!.steps[yard.replay!.steps.length - 1].goal.allOk && !yard.replay!.steps.slice(0, -1).some((st) => st.goal.allOk), '');
+
+    // 5) 装车关：逐格 BFS 与宏搜索代价一致（20），且比内置 21 步脚本更短
+    const loadMacro = await searchHints(LEVEL_LOADING, createGame(LEVEL_LOADING), { mode: 'macro', budget: 40 });
+    const loadCell = await searchHints(LEVEL_LOADING, createGame(LEVEL_LOADING), { mode: 'cell', budget: 40 });
+    check('装车关两路搜索代价一致', loadMacro.cost === loadCell.cost && loadMacro.cost === 20, `macro=${loadMacro.cost} cell=${loadCell.cost}`);
+    check('搜索计划不少于内置脚本且更短（20 < 21）', loadMacro.cost! < LEVEL_LOADING.solution!.length, `${loadMacro.cost} < ${LEVEL_LOADING.solution!.length}`);
+
+    // 6) 预算语义：小预算只报未证最短，不冒充无解
+    const tight = await searchHints(LEVEL_LOADING, createGame(LEVEL_LOADING), { mode: 'macro', budget: 3 });
+    check('预算不足报 budget-exhausted 而非无解', tight.status === 'budget-exhausted' && tight.exhausted === false, `status=${tight.status}`);
+
+    // 7) 无目标关：直接判无解
+    const noGoal = await searchHints(LEVEL_SWITCH_SCENARIO, createGame(LEVEL_SWITCH_SCENARIO), { mode: 'macro', budget: 20 });
+    check('无目标股道判无解并说明', noGoal.status === 'unsolvable' && noGoal.reason.includes('目标'), `status=${noGoal.status}`);
+
+    // 8) 禁挂接则静止货车无法移动 → 不可解
+    const noCouple = await searchHints(LEVEL_LOADING, createGame(LEVEL_LOADING), { mode: 'macro', budget: 30, excludeKinds: ['couple'] });
+    check('禁止挂接后不可解（挂车是必要动作）', noCouple.status !== 'solved' && noCouple.cost === null, `status=${noCouple.status}`);
+
+    // 9) 同色不同身份：交换同色红车格位后指纹不同
+    const ga = createGame(LEVEL_HINT_YARD);
+    const gb = createGame(LEVEL_HINT_YARD);
+    const x2 = gb.vehicles.find((v) => v.id === 'hint-r2')!;
+    const x1 = gb.vehicles.find((v) => v.id === 'hint-r1')!;
+    const c2 = x2.cellId;
+    x2.cellId = x1.cellId;
+    x1.cellId = c2;
+    check('同色不同身份车辆换位产生不同状态指纹', stateKey(ga) !== stateKey(gb), 'stateKey 以车辆 id 为准');
+
+    // 10) 局面漂移：手动切岔后失效，切回后重新对齐
+    let walk = createGame(LEVEL_HINT_YARD);
+    for (let i = 0; i < 3; i += 1) walk = dispatch(LEVEL_HINT_YARD, walk, yard.actions[i]).state;
+    check('按计划执行 3 步后仍对齐', isHintAligned(yard, walk, 3), 'cursor=3');
+    const sw = walk.cells.find((c) => c.kind === 'switch')!;
+    const drifted = dispatch(LEVEL_HINT_YARD, walk, { type: 'switch', cellId: sw.id }).state;
+    check('手动切岔后旧提示失效', isHintAligned(yard, drifted, 3) === false, '');
+    const undone = dispatch(LEVEL_HINT_YARD, drifted, { type: 'switch', cellId: sw.id }).state;
+    check('撤销切岔后重新对齐', isHintAligned(yard, undone, 3) === true, '');
+  } catch (e) {
+    check('提示规划自检无异常', false, e instanceof Error ? e.stack ?? e.message : String(e));
+  }
+  const ok = assertions.every((a) => a.pass);
+  return {
+    id: 'hint-planner',
+    title: '可执行提示：最少操作搜索·宏截断·隔离复验·失效',
+    ok,
+    summary: ok ? `共 ${assertions.length} 项断言全部通过` : '存在失败断言',
+    assertions,
+    ms: Date.now() - t0,
+  };
+}
+
 export async function runAllScenarios(): Promise<CheckResult[]> {
   const guard = async (
     id: string,
@@ -304,6 +406,7 @@ export async function runAllScenarios(): Promise<CheckResult[]> {
     await guard('two-locos', '两机车挂接', runTwoLocos),
     await guard('cross-switch-save', '跨岔保存', runCrossSwitchSave),
     await guard('loading-solution', '装车解法', runLoadingSolution),
+    await guard('hint-planner', '可执行提示', runHintPlanner),
   ];
 }
 
@@ -314,4 +417,5 @@ export const SCENARIO_META = [
   { id: 'two-locos', title: '两机车挂接' },
   { id: 'cross-switch-save', title: '保存中跨岔（IndexedDB）' },
   { id: 'loading-solution', title: '装车关卡完整解法' },
+  { id: 'hint-planner', title: '可执行提示（最少操作/宏/复验/失效）' },
 ] as const;

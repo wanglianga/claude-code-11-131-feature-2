@@ -87,17 +87,17 @@ describe('App React 运行时冒烟', () => {
     expect(buttonByText('撤销')?.disabled).toBe(true);
   }, 30000);
 
-  it('场景自检弹窗在浏览器环境跑完 6 个场景且全部通过', async () => {
+  it('场景自检弹窗在浏览器环境跑完 7 个场景且全部通过', async () => {
     await act(async () => {
       root.render(<App />);
       await sleep(100);
     });
     await clickButton('场景自检');
-    await waitForText('6/6 场景通过', 20000);
+    await waitForText('7/7 场景通过', 30000);
     const summary = document.querySelector('.check-summary')?.textContent ?? '';
-    expect(summary).toContain('6/6 场景通过');
-    // 六个场景卡片都渲染了断言
-    expect(document.querySelectorAll('.check-card').length).toBe(6);
+    expect(summary).toContain('7/7 场景通过');
+    // 七个场景卡片都渲染了断言
+    expect(document.querySelectorAll('.check-card').length).toBe(7);
     expect(document.querySelectorAll('.assert-row.fail').length).toBe(0);
     // 关闭弹窗
     await act(async () => {
@@ -105,6 +105,32 @@ describe('App React 运行时冒烟', () => {
       await sleep(50);
     });
     expect(document.querySelector('.modal')).toBeFalsy();
+  }, 40000);
+
+  it('提示面板：求出最少操作计划并可单步执行下一动作', async () => {
+    await act(async () => {
+      root.render(<App />);
+      await sleep(120);
+    });
+    // 默认装车关：发起宏搜索
+    await clickButton('求最少操作计划');
+    await waitForText('最少 20 个按钮', 20000);
+    expect(document.body.textContent).toContain('隔离裁决器复验');
+    // 宏压缩记录区域存在
+    expect(document.querySelector('.macro-list')).toBeTruthy();
+    // 执行下一动作：游标从 1/20 推进（按钮文案用全角括号）
+    await clickButton('执行下一动作');
+    await sleep(200);
+    expect(document.body.textContent).toContain('2/20');
+    expect(document.body.textContent).toContain('已执行 1/20 步');
+    // 再执行一步后，撤销会让旧提示失效（出现失效横幅）
+    await clickButton('执行下一动作');
+    await sleep(200);
+    await clickButton('撤销');
+    await sleep(200);
+    expect(document.body.textContent).toContain('旧局面参考');
+    const nextBtn = buttonByText('执行下一动作') as HTMLButtonElement;
+    expect(nextBtn.disabled).toBe(true);
   }, 40000);
 
   it('工程库列出内置关卡；编辑模式显示工具与目标编辑', async () => {

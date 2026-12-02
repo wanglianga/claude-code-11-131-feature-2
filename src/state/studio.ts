@@ -2,6 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Action, ColorId, Dir, GameState, Level } from '../engine/types';
 import { createGame, dispatch } from '../engine/engine';
 import { evaluateGoals, Evaluation } from '../engine/goals';
+import {
+  HintCancelToken,
+  HintMode,
+  HintReport,
+  isHintAligned,
+  nextHintAction,
+  searchHints,
+} from '../engine/hint';
 import { BUILTIN_LEVELS, createBlankLevel } from '../engine/seed';
 import * as idb from '../db/idb';
 import {
@@ -84,6 +92,21 @@ export function useStudio() {
   const toastId = useRef(0);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // 可执行提示（独立于进路联锁：搜索全程在隔离副本上进行，不改动 play）
+  const [hintReport, setHintReport] = useState<HintReport | null>(null);
+  const [hintCursor, setHintCursor] = useState(0);
+  const [hintSearching, setHintSearching] = useState(false);
+  const [hintMode, setHintMode] = useState<HintMode>('macro');
+  const [hintBudget, setHintBudget] = useState(40);
+  const [hintPlaying, setHintPlaying] = useState(false);
+  const hintSearchToken = useRef<HintCancelToken | null>(null);
+  const hintPlayToken = useRef(0);
+  // 始终指向最新 play，供异步提示播放循环检测局面是否被手动操作改写
+  const playRef = useRef(play);
+  useEffect(() => {
+    playRef.current = play;
+  }, [play]);
+
   const levels = useMemo(() => {
     const byId = new Map<string, Level>();
     for (const l of BUILTIN_LEVELS) byId.set(l.id, l);
@@ -134,6 +157,12 @@ export function useStudio() {
     (lv: Level, asEdit = false) => {
       demoToken.current += 1;
       setDemoRunning(false);
+      if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+      hintPlayToken.current += 1;
+      setHintPlaying(false);
+      setHintReport(null);
+      setHintCursor(0);
+      setHintSearching(false);
       setDoc(lv);
       setDraft(structuredClone(lv));
       setPlay(createGame(lv));
@@ -164,6 +193,12 @@ export function useStudio() {
       demoToken.current += 1;
       setDemoRunning(false);
       setInteraction({ mode: 'normal' });
+      if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+      hintPlayToken.current += 1;
+      setHintPlaying(false);
+      setHintReport(null);
+      setHintCursor(0);
+      setHintSearching(false);
       if (m === 'edit') {
         setDraft((d) => (d.id === doc.id ? d : structuredClone(doc)));
         setMode('edit');
@@ -190,6 +225,10 @@ export function useStudio() {
 
   const runAction = useCallback(
     (action: Action): boolean => {
+      if (hintPlaying) {
+        pushToast('info', '提示正在播放中：请先「■ 停止播放」（已走步骤不回滚）再手动操作。');
+        return false;
+      }
       const res = dispatch(doc, play, action);
       if (res.ok) {
         setPlayPast((p) => [...p.slice(-99), { ...play, lastMove: null }]);
@@ -201,7 +240,7 @@ export function useStudio() {
       }
       return res.ok;
     },
-    [doc, play, pushToast],
+    [doc, play, pushToast, hintPlaying],
   );
 
   const undoPlay = useCallback(() => {
@@ -227,6 +266,12 @@ export function useStudio() {
   const resetPlay = useCallback(() => {
     demoToken.current += 1;
     setDemoRunning(false);
+    if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+    hintPlayToken.current += 1;
+    setHintPlaying(false);
+    setHintReport(null);
+    setHintCursor(0);
+    setHintSearching(false);
     setPlay(createGame(doc));
     setPlayPast([]);
     setPlayFuture([]);
@@ -289,6 +334,12 @@ export function useStudio() {
       }
       demoToken.current += 1;
       setDemoRunning(false);
+      if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+      hintPlayToken.current += 1;
+      setHintPlaying(false);
+      setHintReport(null);
+      setHintCursor(0);
+      setHintSearching(false);
       setPlay(s);
       setPlayPast([]);
       setPlayFuture([]);
@@ -297,6 +348,116 @@ export function useStudio() {
       pushToast('error', `读取存档失败：${e instanceof Error ? e.message : String(e)}`);
     }
   }, [doc, pushToast]);
+
+  // ---------------- 可执行提示（搜索在隔离副本上进行，与试玩状态互不影响） ----------------
+
+  const clearHint = useCallback(() => {
+    if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+    hintPlayToken.current += 1;
+    setHintPlaying(false);
+    setHintReport(null);
+    setHintCursor(0);
+  }, []);
+
+  const requestHint = useCallback(async () => {
+    if (hintSearchToken.current) hintSearchToken.current.cancelled = true;
+    const token: HintCancelToken = { cancelled: false };
+    hintSearchToken.current = token;
+    hintPlayToken.current += 1;
+    setHintPlaying(false);
+    setHintSearching(true);
+    try {
+      const report = await searchHints(doc, play, { mode: hintMode, budget: hintBudget, token });
+      if (token.cancelled) return;
+      setHintReport(report);
+      setHintCursor(0);
+      if (report.status === 'solved' || report.status === 'already-won') {
+        pushToast(
+          'ok',
+          `提示：最少 ${report.cost} 个按钮完成编组（${hintMode === 'cell' ? '逐格 BFS' : '宏压缩有权搜索'}），隔离裁决器已逐步复验通过。`,
+        );
+      } else if (report.status === 'unsolvable') {
+        pushToast('error', report.reason);
+      } else {
+        pushToast('info', report.reason);
+      }
+    } finally {
+      if (hintSearchToken.current === token) setHintSearching(false);
+    }
+  }, [doc, play, hintMode, hintBudget, pushToast]);
+
+  /** 旧提示是否已与当前局面偏离（手动切岔/撤销/挂脱/恢复存档都会改变状态指纹） */
+  const hintStale = useMemo(
+    () => (hintReport ? !isHintAligned(hintReport, play, hintCursor) : false),
+    [hintReport, play, hintCursor],
+  );
+
+  const executeHintStep = useCallback((): boolean => {
+    if (!hintReport || hintSearching) return false;
+    if (!isHintAligned(hintReport, play, hintCursor)) {
+      pushToast('error', '当前局面已偏离该提示的计划（手动切岔/撤销/挂脱过），旧提示只能留作旧局面参考，请重新搜索。');
+      return false;
+    }
+    const action = nextHintAction(hintReport, hintCursor);
+    if (!action) {
+      pushToast('info', '提示计划已全部执行完毕。');
+      return false;
+    }
+    const ok = runAction(action);
+    if (ok) setHintCursor((c) => c + 1);
+    else pushToast('error', '提示动作在当前局面被引擎拒绝，计划已失效，请重新搜索。');
+    return ok;
+  }, [hintReport, hintSearching, play, hintCursor, runAction, pushToast]);
+
+  const stopHintPlay = useCallback(() => {
+    hintPlayToken.current += 1; // 停止播放但不回滚已经 setPlay 的步骤
+    setHintPlaying(false);
+  }, []);
+
+  /** 从当前游标播放剩余计划；每步真实 dispatch 并写入撤销栈，可随时停止且不回滚 */
+  const playHintAll = useCallback(async () => {
+    const report = hintReport;
+    if (!report || report.status !== 'solved') return;
+    if (!isHintAligned(report, play, hintCursor)) {
+      pushToast('error', '当前局面已偏离该提示的计划，旧提示只能留作参考，请重新搜索。');
+      return;
+    }
+    const token = ++hintPlayToken.current;
+    setHintPlaying(true);
+    let cur = play;
+    let cursor = hintCursor;
+    while (cursor < report.actions.length) {
+      if (hintPlayToken.current !== token) return;
+      await wait(320);
+      if (hintPlayToken.current !== token) return;
+      // 播放间隙玩家若用棋盘手动操作（切岔/挂脱/移动/撤销），play 会偏离 cur：立即中止且不回滚
+      if (playRef.current !== cur) {
+        setHintPlaying(false);
+        pushToast('info', '检测到手动操作改变了局面，提示播放已停止（已走步骤不回滚），旧计划请重新搜索。');
+        return;
+      }
+      const prev = cur;
+      const action = report.actions[cursor];
+      const res = dispatch(doc, prev, action);
+      if (!res.ok) {
+        setPlay(res.state);
+        setHintPlaying(false);
+        pushToast('error', `提示第 ${cursor + 1} 步被引擎拒绝（${res.rejection?.code ?? '?'}），播放终止且不回滚已走步骤。`);
+        return;
+      }
+      cur = res.state;
+      setPlayPast((p) => [...p.slice(-99), { ...prev, lastMove: null }]);
+      setPlayFuture([]);
+      setPlay(cur);
+      cursor += 1;
+      setHintCursor(cursor);
+    }
+    setHintPlaying(false);
+    pushToast(
+      'ok',
+      `提示计划播放完成（${report.actions.length} 步），终点判定：${evaluateGoals(doc, cur).allOk ? '成功' : '未达成'}`,
+    );
+  }, [hintReport, play, hintCursor, doc, pushToast]);
 
   // ---------------- 编辑器历史与提交 ----------------
 
@@ -590,6 +751,10 @@ export function useStudio() {
     demoRunning, editorWarnings, dirty, activeGoalId,
     playPastCount: playPast.length, playFutureCount: playFuture.length,
     editPastCount: editPast.length, editFutureCount: editFuture.length,
+    // 可执行提示
+    hintReport, hintCursor, hintSearching, hintMode, hintBudget, hintPlaying, hintStale,
+    setHintMode, setHintBudget,
+    requestHint, clearHint, executeHintStep, playHintAll, stopHintPlay,
     // setters
     setTab, setModal, setSelection, setTool, setPaintPiece, setVehicleColor, setActiveGoalId,
     setMode: switchMode,

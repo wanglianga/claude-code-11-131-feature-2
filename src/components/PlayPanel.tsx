@@ -4,6 +4,7 @@ import { buildChainGraph } from '../engine/chains';
 import { planMove } from '../engine/engine';
 import { cellById, activeBranch } from '../engine/grid';
 import { COLORS, DIR_LABEL } from '../engine/types';
+import { HintPanel } from './HintPanel';
 
 function MoveEndCard({ s, end }: { s: Studio; end: 'head' | 'tail' }) {
   const selId = s.selection.kind === 'vehicle' ? s.selection.id : null;
@@ -58,6 +59,9 @@ export function PlayPanel({ s }: { s: Studio }) {
           <div className="win-sub">全部目标股道读格的身份/颜色与顺序正确，货车全部入位。</div>
         </div>
       )}
+
+      {/* 可执行提示：独立于进路联锁的最少操作搜索与隔离复验 */}
+      <HintPanel s={s} />
 
       {/* 车串实际序列 */}
       <section className="card">
